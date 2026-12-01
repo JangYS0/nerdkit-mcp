@@ -1,5 +1,7 @@
 # nerdkit-mcp
 
+[![CI](https://github.com/JangYS0/nerdkit-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/JangYS0/nerdkit-mcp/actions/workflows/ci.yml) ![Node >=18](https://img.shields.io/badge/node-%3E%3D18-339933?style=flat-square) ![Zero Dependencies](https://img.shields.io/badge/dependencies-0-0f172a?style=flat-square) ![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
+
 [![JangYS0/nerdkit-mcp MCP server](https://glama.ai/mcp/servers/JangYS0/nerdkit-mcp/badges/score.svg)](https://glama.ai/mcp/servers/JangYS0/nerdkit-mcp)
 
 Zero-dependency local **Model Context Protocol (MCP)** server (`stdio`, Node.js >= 18) providing four diagnostic and security utilities that run completely offline on local inputs:
