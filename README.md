@@ -66,3 +66,9 @@ node server.mjs --lint-mcp ~/.cursor/mcp.json
 ## License
 
 MIT
+
+## Specification & Interactive Browser Companion
+
+- **Engineering Benchmark & CLI Guide:** [Zero-Trust Local MCP Server & HAR / PostgreSQL Diagnostics Manual](https://jangys0.github.io/guides/zero-trust-har-env-mcp-security/)
+- **100% Client-Side Browser Tool:** [NerdKit MCP Config Builder & JSON-RPC 2.0 Inspector](https://global-utils.com/en/mcp-inspector)
+- **All Systems Lab Manuals:** [jangys0.github.io](https://jangys0.github.io/)
