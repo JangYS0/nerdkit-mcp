@@ -13,16 +13,91 @@ import fs from "node:fs";
 import readline from "node:readline";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "nerdkit-mcp", version: "1.0.0" };
+const SERVER_INFO = { name: "nerdkit-mcp", version: "1.1.0" };
 
 // ---------------------------------------------------------------------------
 // 1. HAR 1.2 Secret Scrubber
 // ---------------------------------------------------------------------------
 const SENSITIVE_HEADER_RE = /^(cookie|set-cookie|authorization|proxy-authorization|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-amz-security-token|api-key)$/i;
-const SENSITIVE_QUERY_RE = /^(token|access_token|refresh_token|id_token|api_key|apikey|key|secret|password|sig|signature|x-amz-signature|code|session|sid)$/i;
-const SENSITIVE_JSON_KEY_RE = /(password|passwd|secret|client_secret|access_token|refresh_token|id_token|api_key|apikey|private_key|authorization|session_id|credit_card|cvv)/i;
+const URL_CARRYING_HEADER_RE = /^(referer|referrer|location|content-location)$/i;
+const SENSITIVE_PARAM_RE = /(token|secret|password|passwd|pwd|api[-_]?key|apikey|access[-_]?key|private[-_]?key|client[-_]?secret|auth[-_]?code|^code$|oauth|otp|session|sid|csrf|xsrf|sig|signature|credential|bearer|jwt)/i;
+const SENSITIVE_JSON_KEY_RE = /(password|passwd|pwd|secret|client_secret|token|api[-_]?key|apikey|access[-_]?key|private[-_]?key|authorization|auth[-_]?code|session|sid|csrf|xsrf|credit_card|cvv|credential)/i;
 const BEARER_VALUE_RE = /^(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/i;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g;
+const INLINE_AUTH_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{2,}\b/g;
+const KNOWN_TOKEN_PREFIX_RE = /\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,})\b/g;
+
+function scrubPlainTextSecrets(text) {
+  if (typeof text !== "string" || !text) return text;
+  let out = text
+    .replace(JWT_RE, "[REDACTED_JWT]")
+    .replace(KNOWN_TOKEN_PREFIX_RE, "[REDACTED_KEY]")
+    .replace(INLINE_AUTH_RE, "$1 [REDACTED]");
+
+  // Scrub URL-encoded or key=value pairs when key matches sensitive parameter names
+  out = out.replace(
+    /([?&;\s]|^)([A-Za-z0-9_.-]{2,64})(=)([^&\s"'<>]{1,512})/g,
+    (full, prefix, key, eq, val) => {
+      let decodedKey = key;
+      try {
+        decodedKey = decodeURIComponent(key);
+      } catch {}
+      if (SENSITIVE_PARAM_RE.test(decodedKey) && !/^\[?REDACTED/i.test(val)) {
+        return `${prefix}${key}${eq}[REDACTED]`;
+      }
+      return full;
+    }
+  );
+  return out;
+}
+
+function scrubUrlSecrets(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl) return { url: rawUrl, count: 0 };
+  let count = 0;
+  try {
+    const u = new URL(rawUrl);
+    if (u.username || u.password) {
+      if (u.username) u.username = "REDACTED";
+      if (u.password) u.password = "REDACTED";
+      count++;
+    }
+    for (const [k, v] of u.searchParams.entries()) {
+      if ((SENSITIVE_PARAM_RE.test(k) || JWT_RE.test(v) || KNOWN_TOKEN_PREFIX_RE.test(v)) && v !== "REDACTED") {
+        JWT_RE.lastIndex = 0;
+        KNOWN_TOKEN_PREFIX_RE.lastIndex = 0;
+        u.searchParams.set(k, "REDACTED");
+        count++;
+      }
+    }
+    if (u.hash && u.hash.length > 1) {
+      const hashBody = u.hash.slice(1);
+      if (hashBody.includes("=")) {
+        const hp = new URLSearchParams(hashBody);
+        let hashTouched = false;
+        for (const [k, v] of hp.entries()) {
+          if ((SENSITIVE_PARAM_RE.test(k) || JWT_RE.test(v) || KNOWN_TOKEN_PREFIX_RE.test(v)) && v !== "REDACTED") {
+            JWT_RE.lastIndex = 0;
+            KNOWN_TOKEN_PREFIX_RE.lastIndex = 0;
+            hp.set(k, "REDACTED");
+            count++;
+            hashTouched = true;
+          }
+        }
+        if (hashTouched) u.hash = `#${hp.toString()}`;
+      } else {
+        const scrubbedHash = scrubPlainTextSecrets(hashBody);
+        if (scrubbedHash !== hashBody) {
+          u.hash = `#${scrubbedHash}`;
+          count++;
+        }
+      }
+    }
+    return { url: count > 0 ? u.toString() : rawUrl, count };
+  } catch {
+    const fallback = scrubPlainTextSecrets(rawUrl);
+    return { url: fallback, count: fallback !== rawUrl ? 1 : 0 };
+  }
+}
 
 function scrubJsonValue(val) {
   if (Array.isArray(val)) return val.map(scrubJsonValue);
@@ -33,8 +108,39 @@ function scrubJsonValue(val) {
     }
     return out;
   }
-  if (typeof val === "string") return val.replace(JWT_RE, "[REDACTED_JWT]");
+  if (typeof val === "string") return scrubPlainTextSecrets(val);
   return val;
+}
+
+function scrubBodyPayload(rawText) {
+  if (typeof rawText !== "string" || !rawText) return rawText;
+  const trimmed = rawText.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      return JSON.stringify(scrubJsonValue(JSON.parse(rawText)));
+    } catch {}
+  }
+  // Handle application/x-www-form-urlencoded bodies cleanly when valid key=value pairs exist
+  if (!trimmed.includes("\n") && trimmed.includes("=") && /^[A-Za-z0-9_.%+-]+=/.test(trimmed)) {
+    try {
+      const sp = new URLSearchParams(rawText);
+      let touched = false;
+      for (const [k, v] of sp.entries()) {
+        if (SENSITIVE_PARAM_RE.test(k)) {
+          sp.set(k, "[REDACTED]");
+          touched = true;
+        } else {
+          const sv = scrubPlainTextSecrets(v);
+          if (sv !== v) {
+            sp.set(k, sv);
+            touched = true;
+          }
+        }
+      }
+      if (touched) return sp.toString();
+    } catch {}
+  }
+  return scrubPlainTextSecrets(rawText);
 }
 
 export function redactHarSecrets(harInput, dropResponseBodies = false) {
@@ -57,14 +163,23 @@ export function redactHarSecrets(harInput, dropResponseBodies = false) {
       }
       if (Array.isArray(side.headers)) {
         side.headers = side.headers.map((h) => {
-          if (SENSITIVE_HEADER_RE.test(h.name) || BEARER_VALUE_RE.test(h.value || "")) {
+          const name = String(h.name || "");
+          const value = String(h.value || "");
+          if (SENSITIVE_HEADER_RE.test(name) || BEARER_VALUE_RE.test(value)) {
             redactedHeaders++;
             return { ...h, value: "[REDACTED]" };
           }
-          if (typeof h.value === "string" && JWT_RE.test(h.value)) {
-            JWT_RE.lastIndex = 0;
+          if (URL_CARRYING_HEADER_RE.test(name)) {
+            const { url: cleanHeaderUrl, count } = scrubUrlSecrets(value);
+            if (count > 0) {
+              redactedHeaders++;
+              return { ...h, value: cleanHeaderUrl };
+            }
+          }
+          const scrubbedVal = scrubPlainTextSecrets(value);
+          if (scrubbedVal !== value) {
             redactedHeaders++;
-            return { ...h, value: h.value.replace(JWT_RE, "[REDACTED_JWT]") };
+            return { ...h, value: scrubbedVal };
           }
           return h;
         });
@@ -73,54 +188,71 @@ export function redactHarSecrets(harInput, dropResponseBodies = false) {
 
     if (entry.request) {
       if (typeof entry.request.url === "string") {
-        try {
-          const u = new URL(entry.request.url);
-          let touched = false;
-          for (const [k] of u.searchParams.entries()) {
-            if (SENSITIVE_QUERY_RE.test(k)) {
-              u.searchParams.set(k, "REDACTED");
-              redactedParams++;
-              touched = true;
-            }
-          }
-          if (touched) entry.request.url = u.toString();
-        } catch {}
+        const { url: cleanUrl, count } = scrubUrlSecrets(entry.request.url);
+        if (count > 0) {
+          entry.request.url = cleanUrl;
+          redactedParams += count;
+        }
       }
       if (Array.isArray(entry.request.queryString)) {
-        entry.request.queryString = entry.request.queryString.map((q) =>
-          SENSITIVE_QUERY_RE.test(q.name) ? { ...q, value: "[REDACTED]" } : q
-        );
-      }
-      if (entry.request.postData?.text) {
-        const raw = entry.request.postData.text;
-        try {
-          const scrubbed = JSON.stringify(scrubJsonValue(JSON.parse(raw)));
-          if (scrubbed !== raw) {
-            entry.request.postData.text = scrubbed;
-            redactedBodies++;
+        entry.request.queryString = entry.request.queryString.map((q) => {
+          if (SENSITIVE_PARAM_RE.test(String(q.name || ""))) {
+            return { ...q, value: "[REDACTED]" };
           }
-        } catch {
-          const replaced = raw.replace(JWT_RE, "[REDACTED_JWT]");
-          if (replaced !== raw) {
-            entry.request.postData.text = replaced;
-            redactedBodies++;
+          const sv = scrubPlainTextSecrets(String(q.value ?? ""));
+          return sv !== q.value ? { ...q, value: sv } : q;
+        });
+      }
+      if (entry.request.postData) {
+        let postDataTouched = false;
+        if (Array.isArray(entry.request.postData.params)) {
+          entry.request.postData.params = entry.request.postData.params.map((p) => {
+            if (SENSITIVE_PARAM_RE.test(String(p.name || ""))) {
+              redactedParams++;
+              postDataTouched = true;
+              return { ...p, value: "[REDACTED]" };
+            }
+            if (typeof p.value === "string") {
+              const sv = scrubPlainTextSecrets(p.value);
+              if (sv !== p.value) {
+                redactedParams++;
+                postDataTouched = true;
+                return { ...p, value: sv };
+              }
+            }
+            return p;
+          });
+        }
+        if (typeof entry.request.postData.text === "string" && entry.request.postData.text) {
+          const scrubbed = scrubBodyPayload(entry.request.postData.text);
+          if (scrubbed !== entry.request.postData.text) {
+            entry.request.postData.text = scrubbed;
+            postDataTouched = true;
           }
         }
+        if (postDataTouched) redactedBodies++;
       }
     }
 
-    if (entry.response?.content?.text) {
-      if (dropResponseBodies) {
-        entry.response.content.text = "[OMITTED_BODY]";
-        redactedBodies++;
-      } else {
-        try {
-          const scrubbed = JSON.stringify(scrubJsonValue(JSON.parse(entry.response.content.text)));
+    if (entry.response) {
+      if (typeof entry.response.redirectURL === "string" && entry.response.redirectURL) {
+        const { url: cleanRedirect, count } = scrubUrlSecrets(entry.response.redirectURL);
+        if (count > 0) {
+          entry.response.redirectURL = cleanRedirect;
+          redactedParams += count;
+        }
+      }
+      if (typeof entry.response.content?.text === "string" && entry.response.content.text) {
+        if (dropResponseBodies) {
+          entry.response.content.text = "[OMITTED_BODY]";
+          redactedBodies++;
+        } else {
+          const scrubbed = scrubBodyPayload(entry.response.content.text);
           if (scrubbed !== entry.response.content.text) {
             entry.response.content.text = scrubbed;
             redactedBodies++;
           }
-        } catch {}
+        }
       }
     }
   }

@@ -131,3 +131,61 @@ test("MCP stdio session handles initialize, tools/list, and all 4 tool calls", a
   assert.ok(codes.includes("RELATIVE_SCRIPT_PATH"));
   assert.ok(codes.includes("EXPOSED_ENV_SECRET"));
 });
+
+test("redact_har_secrets scrubs postData.params, auth_code query keys, Basic Auth, hash tokens, and plain-text response secrets", async () => {
+  const { redactHarSecrets } = await import("./server.mjs");
+  const jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePart12345";
+  const har = {
+    log: {
+      version: "1.2",
+      entries: [
+        {
+          request: {
+            method: "POST",
+            url: "https://admin:BasicPass99@api.example.com/oauth/callback?auth_code=ac_live_777&normal=ok#id_token=hash_tok_888",
+            headers: [{ name: "Referer", value: "https://app.example.com/cb?auth_code=ref_ac_555" }],
+            queryString: [
+              { name: "auth_code", value: "ac_live_777" },
+              { name: "normal", value: "ok" },
+            ],
+            postData: {
+              mimeType: "application/x-www-form-urlencoded",
+              params: [
+                { name: "client_secret", value: "form_secret_111" },
+                { name: "password", value: "form_pass_222" },
+                { name: "grant_type", value: "authorization_code" },
+              ],
+              text: "client_secret=form_secret_111&password=form_pass_222&grant_type=authorization_code",
+            },
+          },
+          response: {
+            status: 200,
+            redirectURL: "https://app.example.com/done#access_token=redir_tok_333",
+            headers: [],
+            content: {
+              mimeType: "text/plain",
+              text: `Authorization: Bearer plain_bearer_44444444\napiKey=sk-proj-1234567890abcdefghijklmnop\njwt=${jwt}`,
+            },
+          },
+        },
+      ],
+    },
+  };
+
+  const out = JSON.stringify(redactHarSecrets(har));
+  for (const leaked of [
+    "BasicPass99",
+    "ac_live_777",
+    "hash_tok_888",
+    "ref_ac_555",
+    "form_secret_111",
+    "form_pass_222",
+    "redir_tok_333",
+    "plain_bearer_44444444",
+    "sk-proj-1234567890abcdefghijklmnop",
+    "signaturePart12345",
+  ]) {
+    assert.ok(!out.includes(leaked), `Leaked secret in HAR redaction: ${leaked}`);
+  }
+  assert.ok(out.includes("authorization_code"));
+});
