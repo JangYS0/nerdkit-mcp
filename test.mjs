@@ -189,3 +189,45 @@ test("redact_har_secrets scrubs postData.params, auth_code query keys, Basic Aut
   }
   assert.ok(out.includes("authorization_code"));
 });
+
+test("redact_har_secrets preserves repeated form/query keys without skipping trailing password and scrubs base64-encoded response bodies", async () => {
+  const { redactHarSecrets } = await import("./server.mjs");
+  const b64Payload = Buffer.from(JSON.stringify({ access_token: "b64_secret_tok_999", ok: true }), "utf8").toString("base64");
+  const har = {
+    log: {
+      version: "1.2",
+      entries: [
+        {
+          request: {
+            method: "POST",
+            url: "https://api.example.com/submit?a=1&a=sk-abcdefghijklmnopqrstuvwx&password=url_trailing_secret",
+            headers: [],
+            postData: {
+              mimeType: "application/x-www-form-urlencoded",
+              text: "a=1&a=sk-abcdefghijklmnopqrstuvwx&password=form_trailing_secret",
+            },
+          },
+          response: {
+            status: 200,
+            headers: [],
+            content: {
+              mimeType: "application/json",
+              encoding: "base64",
+              text: b64Payload,
+            },
+          },
+        },
+      ],
+    },
+  };
+
+  const res = redactHarSecrets(har);
+  const serialized = JSON.stringify(res);
+  const decodedResp = Buffer.from(res.har.log.entries[0].response.content.text, "base64").toString("utf8");
+
+  assert.ok(!serialized.includes("sk-abcdefghijklmnopqrstuvwx"));
+  assert.ok(!serialized.includes("url_trailing_secret"));
+  assert.ok(!serialized.includes("form_trailing_secret"));
+  assert.ok(!decodedResp.includes("b64_secret_tok_999"), `Base64 response leaked secret: ${decodedResp}`);
+  assert.ok(decodedResp.includes("[REDACTED]"));
+});

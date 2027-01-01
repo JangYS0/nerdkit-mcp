@@ -13,7 +13,7 @@ import fs from "node:fs";
 import readline from "node:readline";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "nerdkit-mcp", version: "1.1.0" };
+const SERVER_INFO = { name: "nerdkit-mcp", version: "1.1.1" };
 
 // ---------------------------------------------------------------------------
 // 1. HAR 1.2 Secret Scrubber
@@ -51,6 +51,31 @@ function scrubPlainTextSecrets(text) {
   return out;
 }
 
+function scrubSearchParams(sp) {
+  const entries = Array.from(sp.entries());
+  const next = new URLSearchParams();
+  let count = 0;
+  for (const [k, v] of entries) {
+    const hasJwt = JWT_RE.test(v);
+    JWT_RE.lastIndex = 0;
+    const hasPrefixedKey = KNOWN_TOKEN_PREFIX_RE.test(v);
+    KNOWN_TOKEN_PREFIX_RE.lastIndex = 0;
+    if ((SENSITIVE_PARAM_RE.test(k) || hasJwt || hasPrefixedKey) && !/^\[?REDACTED/i.test(v)) {
+      next.append(k, "REDACTED");
+      count++;
+    } else {
+      const sv = scrubPlainTextSecrets(v);
+      if (sv !== v) {
+        next.append(k, sv);
+        count++;
+      } else {
+        next.append(k, v);
+      }
+    }
+  }
+  return { params: next, count };
+}
+
 function scrubUrlSecrets(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl) return { url: rawUrl, count: 0 };
   let count = 0;
@@ -61,29 +86,21 @@ function scrubUrlSecrets(rawUrl) {
       if (u.password) u.password = "REDACTED";
       count++;
     }
-    for (const [k, v] of u.searchParams.entries()) {
-      if ((SENSITIVE_PARAM_RE.test(k) || JWT_RE.test(v) || KNOWN_TOKEN_PREFIX_RE.test(v)) && v !== "REDACTED") {
-        JWT_RE.lastIndex = 0;
-        KNOWN_TOKEN_PREFIX_RE.lastIndex = 0;
-        u.searchParams.set(k, "REDACTED");
-        count++;
+    if (u.search && u.search.length > 1) {
+      const { params: nextSearch, count: c } = scrubSearchParams(u.searchParams);
+      if (c > 0) {
+        u.search = `?${nextSearch.toString()}`;
+        count += c;
       }
     }
     if (u.hash && u.hash.length > 1) {
       const hashBody = u.hash.slice(1);
       if (hashBody.includes("=")) {
-        const hp = new URLSearchParams(hashBody);
-        let hashTouched = false;
-        for (const [k, v] of hp.entries()) {
-          if ((SENSITIVE_PARAM_RE.test(k) || JWT_RE.test(v) || KNOWN_TOKEN_PREFIX_RE.test(v)) && v !== "REDACTED") {
-            JWT_RE.lastIndex = 0;
-            KNOWN_TOKEN_PREFIX_RE.lastIndex = 0;
-            hp.set(k, "REDACTED");
-            count++;
-            hashTouched = true;
-          }
+        const { params: nextHash, count: hc } = scrubSearchParams(new URLSearchParams(hashBody));
+        if (hc > 0) {
+          u.hash = `#${nextHash.toString()}`;
+          count += hc;
         }
-        if (hashTouched) u.hash = `#${hp.toString()}`;
       } else {
         const scrubbedHash = scrubPlainTextSecrets(hashBody);
         if (scrubbedHash !== hashBody) {
@@ -120,27 +137,47 @@ function scrubBodyPayload(rawText) {
       return JSON.stringify(scrubJsonValue(JSON.parse(rawText)));
     } catch {}
   }
-  // Handle application/x-www-form-urlencoded bodies cleanly when valid key=value pairs exist
+  // Handle application/x-www-form-urlencoded bodies without collapsing repeated keys
   if (!trimmed.includes("\n") && trimmed.includes("=") && /^[A-Za-z0-9_.%+-]+=/.test(trimmed)) {
     try {
-      const sp = new URLSearchParams(rawText);
-      let touched = false;
-      for (const [k, v] of sp.entries()) {
-        if (SENSITIVE_PARAM_RE.test(k)) {
-          sp.set(k, "[REDACTED]");
-          touched = true;
-        } else {
-          const sv = scrubPlainTextSecrets(v);
-          if (sv !== v) {
-            sp.set(k, sv);
-            touched = true;
-          }
-        }
-      }
-      if (touched) return sp.toString();
+      const { params: nextForm, count } = scrubSearchParams(new URLSearchParams(rawText));
+      if (count > 0) return nextForm.toString();
     } catch {}
   }
   return scrubPlainTextSecrets(rawText);
+}
+
+function scrubContentObject(contentObj, dropBody = false) {
+  if (!contentObj || typeof contentObj.text !== "string" || !contentObj.text) return false;
+  if (dropBody) {
+    contentObj.text = "[OMITTED_BODY]";
+    delete contentObj.encoding;
+    return true;
+  }
+  if (String(contentObj.encoding || "").toLowerCase() === "base64") {
+    try {
+      const buf = Buffer.from(contentObj.text, "base64");
+      const decoded = buf.toString("utf8");
+      const mime = String(contentObj.mimeType || "").toLowerCase();
+      const looksTextual =
+        /json|text|xml|javascript|urlencoded|html|graphql|jwt/.test(mime) ||
+        !/[\x00-\x08\x0E-\x1F]/.test(decoded);
+      if (looksTextual) {
+        const scrubbedDecoded = scrubBodyPayload(decoded);
+        if (scrubbedDecoded !== decoded) {
+          contentObj.text = Buffer.from(scrubbedDecoded, "utf8").toString("base64");
+          return true;
+        }
+      }
+    } catch {}
+    return false;
+  }
+  const scrubbed = scrubBodyPayload(contentObj.text);
+  if (scrubbed !== contentObj.text) {
+    contentObj.text = scrubbed;
+    return true;
+  }
+  return false;
 }
 
 export function redactHarSecrets(harInput, dropResponseBodies = false) {
@@ -242,17 +279,8 @@ export function redactHarSecrets(harInput, dropResponseBodies = false) {
           redactedParams += count;
         }
       }
-      if (typeof entry.response.content?.text === "string" && entry.response.content.text) {
-        if (dropResponseBodies) {
-          entry.response.content.text = "[OMITTED_BODY]";
-          redactedBodies++;
-        } else {
-          const scrubbed = scrubBodyPayload(entry.response.content.text);
-          if (scrubbed !== entry.response.content.text) {
-            entry.response.content.text = scrubbed;
-            redactedBodies++;
-          }
-        }
+      if (scrubContentObject(entry.response.content, dropResponseBodies)) {
+        redactedBodies++;
       }
     }
   }
