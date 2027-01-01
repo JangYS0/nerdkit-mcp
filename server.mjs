@@ -11,9 +11,10 @@
  */
 import fs from "node:fs";
 import readline from "node:readline";
+import { fileURLToPath } from "node:url";
 
 const PROTOCOL_VERSION = "2024-11-05";
-const SERVER_INFO = { name: "nerdkit-mcp", version: "1.1.1" };
+const SERVER_INFO = { name: "nerdkit-mcp", version: "1.1.2" };
 
 // ---------------------------------------------------------------------------
 // 1. HAR 1.2 Secret Scrubber
@@ -26,6 +27,11 @@ const BEARER_VALUE_RE = /^(Bearer|Basic|Digest|Token)\s+[A-Za-z0-9._~+/=-]+/i;
 const INLINE_AUTH_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}/gi;
 const JWT_RE = /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{2,}\b/g;
 const KNOWN_TOKEN_PREFIX_RE = /\b(sk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,})\b/g;
+
+const REDACTED_TOKENS = new Set(["REDACTED", "[REDACTED]", "[REDACTED_JWT]", "[REDACTED_KEY]", "[OMITTED_BODY]"]);
+function isRedactedPlaceholder(val) {
+  return REDACTED_TOKENS.has(val);
+}
 
 function scrubPlainTextSecrets(text) {
   if (typeof text !== "string" || !text) return text;
@@ -42,7 +48,7 @@ function scrubPlainTextSecrets(text) {
       try {
         decodedKey = decodeURIComponent(key);
       } catch {}
-      if (SENSITIVE_PARAM_RE.test(decodedKey) && !/^\[?REDACTED/i.test(val)) {
+      if (SENSITIVE_PARAM_RE.test(decodedKey) && !isRedactedPlaceholder(val)) {
         return `${prefix}${key}${eq}[REDACTED]`;
       }
       return full;
@@ -60,7 +66,7 @@ function scrubSearchParams(sp) {
     JWT_RE.lastIndex = 0;
     const hasPrefixedKey = KNOWN_TOKEN_PREFIX_RE.test(v);
     KNOWN_TOKEN_PREFIX_RE.lastIndex = 0;
-    if ((SENSITIVE_PARAM_RE.test(k) || hasJwt || hasPrefixedKey) && !/^\[?REDACTED/i.test(v)) {
+    if ((SENSITIVE_PARAM_RE.test(k) || hasJwt || hasPrefixedKey) && !isRedactedPlaceholder(v)) {
       next.append(k, "REDACTED");
       count++;
     } else {
@@ -606,9 +612,14 @@ function handleRpcMessage(msg) {
   }
 }
 
-const isEntrypoint =
-  import.meta.url === `file://${process.argv[1]?.replace(/\\/g, "/")}` ||
-  process.argv[1]?.endsWith("server.mjs");
+let isEntrypoint = false;
+if (process.argv[1]) {
+  try {
+    isEntrypoint = fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    isEntrypoint = process.argv[1].endsWith("server.mjs") || process.argv[1].endsWith("nerdkit-mcp");
+  }
+}
 
 if (isEntrypoint) {
   const args = process.argv.slice(2);

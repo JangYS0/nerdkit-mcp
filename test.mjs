@@ -230,4 +230,20 @@ test("redact_har_secrets preserves repeated form/query keys without skipping tra
   assert.ok(!serialized.includes("form_trailing_secret"));
   assert.ok(!decodedResp.includes("b64_secret_tok_999"), `Base64 response leaked secret: ${decodedResp}`);
   assert.ok(decodedResp.includes("[REDACTED]"));
+
+  // Tokens starting with literal "REDACTED..." must still be scrubbed (only exact placeholders are skipped)
+  const prefixRes = redactHarSecrets({
+    log: {
+      version: "1.2",
+      entries: [
+        {
+          request: { method: "GET", url: "https://api.example.com/cb?token=REDACTED_real_secret_xyz", headers: [] },
+          response: { status: 302, redirectURL: "https://app.example.com/in?access_token=REDACTED_redir_secret_999", headers: [] },
+        },
+      ],
+    },
+  });
+  const prefixStr = JSON.stringify(prefixRes);
+  assert.ok(!prefixStr.includes("REDACTED_real_secret_xyz"));
+  assert.ok(!prefixStr.includes("REDACTED_redir_secret_999"));
 });
